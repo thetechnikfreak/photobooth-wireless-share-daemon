@@ -568,7 +568,15 @@ async fn handle_quickshare_send(
         return write_json(stream, 400, "Bad Request", r#"{"ok":false,"error":"Missing endpoint_id"}"#).await;
     };
 
-    let Some(photo_path) = resolve_safe_photo(&state.photos_dir, &file) else {
+    let use_ble_cache = json_get_bool(body, "use_ble_cache").unwrap_or(false);
+    let cache_dir = std::env::temp_dir().join("photobooth-ws-cache");
+    let resolved = if use_ble_cache {
+        resolve_safe_photo(&cache_dir, &file)
+            .or_else(|| resolve_safe_photo(&state.photos_dir, &file))
+    } else {
+        resolve_safe_photo(&state.photos_dir, &file)
+    };
+    let Some(photo_path) = resolved else {
         return write_json(stream, 404, "Not Found", r#"{"ok":false,"error":"Photo not found"}"#).await;
     };
 
