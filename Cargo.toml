@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0"
 log = "0.4"
+mime_guess = "2.0"
 rqs_lib = { git = "https://github.com/ignotusbucius/open-quickshare.git", rev = "5067611ed924e6eeed0c50dfa7c1a63bfb3b075f" }
 tokio = { version = "1.43", features = [
     "macros",
