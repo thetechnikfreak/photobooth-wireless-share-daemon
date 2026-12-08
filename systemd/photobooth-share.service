@@ -10,6 +10,7 @@ WorkingDirectory=__PHOTOBOOTH_DIR__
 Environment="RQS_DEVICE_NAME=Photobooth"
 Environment="BIND_ADDR=127.0.0.1:8788"
 Environment="PREFER=ble"
+Environment="RQS_WIFI_IFACE=__WIFI_IFACE__"
 Environment="PHOTOS_DIR=__PHOTOBOOTH_DIR__/data/images"
 Environment="THUMBS_DIR=__PHOTOBOOTH_DIR__/data/thumbs"
 ExecStart=/usr/local/bin/photobooth-share

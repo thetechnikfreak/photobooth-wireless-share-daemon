@@ -125,10 +125,15 @@ fi
 
 if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
     echo "==> 3/3 Installing, enabling & starting $SERVICE_NAME..."
+    WIFI_IFACE="${RQS_WIFI_IFACE:-}"
+    if [[ -z "$WIFI_IFACE" && -d /sys/class/net/wlan1 ]]; then
+        WIFI_IFACE="wlan1"
+    fi
     TMP_SVC="$(mktemp)"
     sed \
         -e "s|__USER__|$USER|g" \
         -e "s|__PHOTOBOOTH_DIR__|$PHOTOBOOTH_DIR|g" \
+        -e "s|__WIFI_IFACE__|$WIFI_IFACE|g" \
         "$REPO_ROOT/systemd/photobooth-share.service" > "$TMP_SVC"
     sudo install -m 0644 "$TMP_SVC" "/etc/systemd/system/${SERVICE_NAME}"
     rm -f "$TMP_SVC"

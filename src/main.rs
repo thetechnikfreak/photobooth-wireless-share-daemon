@@ -100,6 +100,7 @@ struct DiscoveryControl {
 
 struct AppState {
     device_name: RwLock<String>,
+    wifi_iface: Option<String>,
     photos_dir: PathBuf,
     thumbs_dir: PathBuf,
     rqs: std::sync::Mutex<Option<RQS>>,
@@ -137,13 +138,18 @@ async fn main() -> Result<(), anyhow::Error> {
     );
     let prefer_env = std::env::var("PREFER").unwrap_or_else(|_| "ble".to_string());
     let prefer_ble = !matches!(prefer_env.to_ascii_lowercase().as_str(), "auto" | "wifi");
+    let wifi_iface = std::env::var("RQS_WIFI_IFACE")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     info!(
-        "Starting photobooth_share: device_name={:?}, bind={}, photos_dir={}, prefer_ble={}",
+        "Starting photobooth_share: device_name={:?}, bind={}, photos_dir={}, prefer_ble={}, wifi_iface={:?}",
         device_name,
         bind_addr,
         photos_dir.display(),
-        prefer_ble
+        prefer_ble,
+        wifi_iface
     );
 
     let mut rqs = RQS::new(Visibility::Visible, None, None, Some(device_name.clone()));
@@ -153,6 +159,7 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let state = Arc::new(AppState {
         device_name: RwLock::new(device_name),
+        wifi_iface,
         photos_dir,
         thumbs_dir,
         rqs: std::sync::Mutex::new(Some(rqs)),
@@ -505,6 +512,8 @@ async fn start_quickshare_discovery(state: &Arc<AppState>, force: bool) -> Resul
         return Ok(());
     }
 
+    release_owly_radio(state).await;
+
     if was_running {
         stop_quickshare_discovery(state).await;
         // Brief pause avoids BlueZ 0xFE2C advert unregister/register races.
@@ -621,6 +630,10 @@ async fn handle_quickshare_send(
             error: None,
             started_at: Instant::now(),
         };
+    }
+
+    if is_ble {
+        release_owly_radio(state).await;
     }
 
     info!("Sending {:?} via Quick Share to {:?} (id={:?}, ble={})", file, target_name, ei.id, is_ble);
@@ -764,6 +777,64 @@ async fn check_owly_doctor() -> Result<Option<String>, String> {
     Ok(Some(reason))
 }
 
+async fn set_nm_managed(iface: &str, managed: bool) {
+    let val = if managed { "yes" } else { "no" };
+    let ok = match Command::new("nmcli")
+        .args(["dev", "set", iface, "managed", val])
+        .output()
+        .await
+    {
+        Ok(out) => out.status.success(),
+        Err(_) => false,
+    };
+
+    if !ok {
+        let _ = Command::new("sudo")
+            .args(["-n", "nmcli", "dev", "set", iface, "managed", val])
+            .output()
+            .await;
+    }
+
+    if managed {
+        for _ in 0..15 {
+            if let Ok(out) = Command::new("nmcli")
+                .args(["-g", "GENERAL.STATE", "device", "show", iface])
+                .output()
+                .await
+            {
+                let st = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                if out.status.success() && !st.trim().is_empty() && !st.contains("unmanaged") {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}
+
+async fn release_owly_radio(state: &Arc<AppState>) {
+    let taken = {
+        let mut guard = state.owly_radio_child.lock().await;
+        guard.take()
+    };
+    if let Some(mut child) = taken {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        info!("Released owly radio lease for Quick Share");
+    }
+
+    for _ in 0..15 {
+        if !Path::new("/sys/class/net/awdl0").exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    if let Some(iface) = state.wifi_iface.as_deref() {
+        set_nm_managed(iface, true).await;
+    }
+}
+
 async fn wait_for_awdl0(child: &mut Child, deadline: Instant) -> Result<(), String> {
     loop {
         if let Ok(Some(exit)) = child.try_wait() {
@@ -802,6 +873,10 @@ async fn ensure_owly_radio_up(state: &Arc<AppState>) -> Result<(), String> {
 
     // Free Quick Share BLE scanning first so AirDrop BLE wake-up works cleanly.
     stop_quickshare_discovery(state).await;
+
+    if let Some(iface) = state.wifi_iface.as_deref() {
+        set_nm_managed(iface, false).await;
+    }
 
     let mut guard = state.owly_radio_child.lock().await;
     if let Some(mut existing) = guard.take() {
