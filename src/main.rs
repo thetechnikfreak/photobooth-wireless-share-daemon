@@ -764,11 +764,39 @@ async fn check_owly_doctor() -> Result<Option<String>, String> {
     Ok(Some(reason))
 }
 
-async fn ensure_owly_radio_up(state: &Arc<AppState>) -> Result<(), String> {
-    // Check if owly radio is already leased / running.
-    if let Ok(out) = Command::new("owly").args(["radio", "peers"]).output().await {
-        if out.status.success() {
+async fn wait_for_awdl0(child: &mut Child, deadline: Instant) -> Result<(), String> {
+    loop {
+        if let Ok(Some(exit)) = child.try_wait() {
+            let mut err_buf = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                let _ = se.read_to_string(&mut err_buf).await;
+            }
+            return Err(format!(
+                "owly radio up exited ({exit}): {}",
+                err_buf.trim()
+            ));
+        }
+
+        if Path::new("/sys/class/net/awdl0").exists() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
             return Ok(());
+        }
+
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for awdl0 interface to come up".to_string());
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn ensure_owly_radio_up(state: &Arc<AppState>) -> Result<(), String> {
+    // Check if owly radio interface exists and is already leased / running.
+    if Path::new("/sys/class/net/awdl0").exists() {
+        if let Ok(out) = Command::new("owly").args(["radio", "peers"]).output().await {
+            if out.status.success() {
+                return Ok(());
+            }
         }
     }
 
@@ -776,9 +804,19 @@ async fn ensure_owly_radio_up(state: &Arc<AppState>) -> Result<(), String> {
     stop_quickshare_discovery(state).await;
 
     let mut guard = state.owly_radio_child.lock().await;
-    if let Some(child) = guard.as_mut() {
-        if let Ok(None) = child.try_wait() {
-            return Ok(());
+    if let Some(mut existing) = guard.take() {
+        if let Ok(None) = existing.try_wait() {
+            match wait_for_awdl0(&mut existing, Instant::now() + Duration::from_secs(8)).await {
+                Ok(()) => {
+                    *guard = Some(existing);
+                    return Ok(());
+                }
+                Err(err) => {
+                    let _ = existing.kill().await;
+                    let _ = existing.wait().await;
+                    return Err(err);
+                }
+            }
         }
     }
 
@@ -789,20 +827,18 @@ async fn ensure_owly_radio_up(state: &Arc<AppState>) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Failed to start owly radio: {e}"))?;
 
-    tokio::time::sleep(Duration::from_millis(1200)).await;
-    if let Ok(Some(exit)) = child.try_wait() {
-        let mut err_buf = String::new();
-        if let Some(mut se) = child.stderr.take() {
-            let _ = se.read_to_string(&mut err_buf).await;
+    match wait_for_awdl0(&mut child, Instant::now() + Duration::from_secs(8)).await {
+        Ok(()) => {
+            *guard = Some(child);
+            Ok(())
         }
-        return Err(format!(
-            "owly radio up exited ({exit}): {}",
-            err_buf.trim()
-        ));
+        Err(err) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            *guard = None;
+            Err(err)
+        }
     }
-
-    *guard = Some(child);
-    Ok(())
 }
 
 async fn handle_airdrop_scan(
