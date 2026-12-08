@@ -63,3 +63,15 @@ bash scripts/install.sh --uninstall
 1. Enable **Admin Panel -> AirDrop & Quick Share -> Enable wireless photo sharing**.
 2. Keep **Daemon URL** as `http://127.0.0.1:8788`.
 3. The installer copies the guide MP4 files to `/var/www/html/private/videos/wireless-share/`, matching Photobooth's default video path settings.
+
+## Headless / SSH / systemd AirDrop Permission (`polkit`)
+
+If `owly` fails with `polkit allows it from a local session ... (action io.github.t4t5.Owly.acquire)`, allow your daemon user (for example `pi`) in `/etc/polkit-1/rules.d/50-owly-photobooth.rules` (`scripts/install.sh` writes this automatically):
+
+```javascript
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("io.github.t4t5.Owly.") === 0 && subject.user === "pi") {
+        return polkit.Result.YES;
+    }
+});
+```

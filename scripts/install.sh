@@ -17,6 +17,7 @@ PHOTOBOOTH_DIR="${PHOTOBOOTH_DIR:-/var/www/html}"
 BIN_DEST="/usr/local/bin/photobooth-share"
 SERVICE_NAME="photobooth-share.service"
 VIDEO_DEST_DIR="$PHOTOBOOTH_DIR/private/videos/wireless-share"
+POLKIT_RULE="/etc/polkit-1/rules.d/50-owly-photobooth.rules"
 
 UNINSTALL=0
 INSTALL_SYSTEMD=0
@@ -47,6 +48,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
         sudo systemctl daemon-reload || true
     fi
     sudo rm -f "$BIN_DEST"
+    sudo rm -f "$POLKIT_RULE"
     sudo rm -f \
         "$VIDEO_DEST_DIR/quickshare.mp4" \
         "$VIDEO_DEST_DIR/airdrop.mp4"
@@ -105,6 +107,20 @@ if [[ -d "$PHOTOBOOTH_DIR" ]]; then
     done
 else
     echo "Note: $PHOTOBOOTH_DIR not found; skipping video asset installation."
+fi
+
+if [[ -d /etc/polkit-1/rules.d ]]; then
+    TMP_POLKIT="$(mktemp)"
+    cat > "$TMP_POLKIT" <<EOF
+polkit.addRule(function(action, subject) {
+    if (action.id.indexOf("io.github.t4t5.Owly.") === 0 && subject.user === "${USER}") {
+        return polkit.Result.YES;
+    }
+});
+EOF
+    sudo install -m 0644 "$TMP_POLKIT" "$POLKIT_RULE"
+    rm -f "$TMP_POLKIT"
+    echo "Installed Polkit rule for headless owly access: $POLKIT_RULE"
 fi
 
 if [[ "$INSTALL_SYSTEMD" -eq 1 ]]; then
