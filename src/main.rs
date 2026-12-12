@@ -703,14 +703,26 @@ async fn handle_rqs_channel_message(state: &AppState, cm: ChannelMessage) {
                 tr.error = Some("Declined on phone".to_string());
             }
             TransferState::Cancelled => {
-                tr.active = false;
-                tr.status = "cancelled".to_string();
+                if tr.total_bytes > 0 && tr.ack_bytes >= tr.total_bytes {
+                    tr.active = false;
+                    tr.status = "finished".to_string();
+                    tr.error = None;
+                } else {
+                    tr.active = false;
+                    tr.status = "cancelled".to_string();
+                }
             }
             TransferState::Disconnected => {
-                tr.active = false;
-                tr.status = "error".to_string();
-                if tr.error.is_none() {
-                    tr.error = Some("Connection closed before transfer finished".to_string());
+                if tr.total_bytes > 0 && tr.ack_bytes >= tr.total_bytes {
+                    tr.active = false;
+                    tr.status = "finished".to_string();
+                    tr.error = None;
+                } else {
+                    tr.active = false;
+                    tr.status = "error".to_string();
+                    if tr.error.is_none() {
+                        tr.error = Some("Connection closed before transfer finished".to_string());
+                    }
                 }
             }
             _ => {
