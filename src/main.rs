@@ -59,6 +59,10 @@ struct AirDropState {
     last_scan_epoch: u64,
 }
 
+/// Must match rqs_lib's BLE_SEND_MAX_BYTES (hdl/outbound.rs): pure-BLE
+/// payloads larger than this are refused up front and surface as Cancelled.
+const BLE_OVERSIZE_LIMIT: u64 = 1_048_576;
+
 #[derive(Clone, Debug)]
 struct TransferStatus {
     generation: u64,
@@ -73,6 +77,7 @@ struct TransferStatus {
     total_bytes: u64,
     error: Option<String>,
     started_at: Instant,
+    ble_oversized: bool,
 }
 
 impl Default for TransferStatus {
@@ -90,6 +95,7 @@ impl Default for TransferStatus {
             total_bytes: 0,
             error: None,
             started_at: Instant::now(),
+            ble_oversized: false,
         }
     }
 }
@@ -589,16 +595,14 @@ async fn handle_quickshare_send(
     let use_ble_cache = json_get_bool(body, "use_ble_cache").unwrap_or(false);
     let cache_dir = std::env::temp_dir().join("photobooth-ws-cache");
     let source_path = json_get_str(body, "source_path");
-    let resolved = if let Some(sp) = source_path {
-        resolve_source_path(&sp, &state.allowed_roots)
+    let cached = if use_ble_cache {
+        resolve_safe_photo(&cache_dir, &file)
     } else {
-        let cached = if use_ble_cache {
-            resolve_safe_photo(&cache_dir, &file)
-        } else {
-            None
-        };
-        cached.or_else(|| resolve_safe_photo(&state.photos_dir, &file))
+        None
     };
+    let resolved = cached
+        .or_else(|| source_path.and_then(|sp| resolve_source_path(&sp, &state.allowed_roots)))
+        .or_else(|| resolve_safe_photo(&state.photos_dir, &file));
     let Some(photo_path) = resolved else {
         return write_json(stream, 404, "Not Found", r#"{"ok":false,"error":"Photo not found"}"#).await;
     };
@@ -646,6 +650,7 @@ async fn handle_quickshare_send(
             )
             .await;
         }
+        let file_total = std::fs::metadata(&photo_path).map(|m| m.len()).unwrap_or(0);
         let next_gen = tr.generation.wrapping_add(1);
         *tr = TransferStatus {
             generation: next_gen,
@@ -657,9 +662,10 @@ async fn handle_quickshare_send(
             target_name: target_name.clone(),
             pin: None,
             ack_bytes: 0,
-            total_bytes: std::fs::metadata(&photo_path).map(|m| m.len()).unwrap_or(0),
+            total_bytes: file_total,
             error: None,
             started_at: Instant::now(),
+            ble_oversized: is_ble && file_total > BLE_OVERSIZE_LIMIT,
         };
     }
 
@@ -730,6 +736,16 @@ async fn handle_rqs_channel_message(state: &AppState, cm: ChannelMessage) {
                     tr.active = false;
                     tr.status = "finished".to_string();
                     tr.error = None;
+                } else if tr.ble_oversized && tr.ack_bytes == 0 {
+                    // Pure-BLE payload exceeded the size limit and was refused
+                    // up front (rqs_lib sends Cancelled + disconnect). Report
+                    // as error so the UI's on-demand BLE compression retry
+                    // (ble_fallback) can kick in.
+                    tr.active = false;
+                    tr.status = "error".to_string();
+                    tr.error = Some(
+                        "File is too large for the Bluetooth link; retrying compressed".to_string(),
+                    );
                 } else {
                     tr.active = false;
                     tr.status = "cancelled".to_string();
@@ -1115,6 +1131,7 @@ async fn handle_airdrop_send(
             total_bytes: std::fs::metadata(&photo_path).map(|m| m.len()).unwrap_or(0),
             error: None,
             started_at: Instant::now(),
+            ble_oversized: false,
         };
         next_gen
     };
