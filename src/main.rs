@@ -13,6 +13,8 @@
 //   BIND_ADDR         HTTP listen address (default: "127.0.0.1:8788")
 //   PHOTOS_DIR        Full-size photobooth images (default: "/var/www/html/data/images")
 //   THUMBS_DIR        Photobooth thumbnails (default: "/var/www/html/data/thumbs")
+//   ALLOWED_PHOTO_ROOTS  Colon-separated roots that per-request `source_path`
+//                     values may point into (default: "/var/www")
 //   PREFER            "ble" (default, off-network first) or "auto" (BLE + LAN mDNS)
 
 use std::collections::HashMap;
@@ -103,6 +105,7 @@ struct AppState {
     wifi_iface: Option<String>,
     photos_dir: PathBuf,
     thumbs_dir: PathBuf,
+    allowed_roots: Vec<PathBuf>,
     rqs: std::sync::Mutex<Option<RQS>>,
     sender_file: mpsc::Sender<SendInfo>,
     message_sender: broadcast::Sender<ChannelMessage>,
@@ -136,6 +139,19 @@ async fn main() -> Result<(), anyhow::Error> {
     let thumbs_dir = PathBuf::from(
         std::env::var("THUMBS_DIR").unwrap_or_else(|_| "/var/www/html/data/thumbs".to_string()),
     );
+    // Roots that per-request `source_path` values may point into, so one
+    // daemon can serve photos from any photobooth installation.
+    let mut allowed_roots: Vec<PathBuf> = std::env::var("ALLOWED_PHOTO_ROOTS")
+        .unwrap_or_else(|_| "/var/www".to_string())
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter_map(|p| p.canonicalize().ok())
+        .collect();
+    if allowed_roots.is_empty() {
+        allowed_roots.push(PathBuf::from("/var/www"));
+    }
     let prefer_env = std::env::var("PREFER").unwrap_or_else(|_| "ble".to_string());
     let prefer_ble = !matches!(prefer_env.to_ascii_lowercase().as_str(), "auto" | "wifi");
     let wifi_iface = std::env::var("RQS_WIFI_IFACE")
@@ -144,12 +160,13 @@ async fn main() -> Result<(), anyhow::Error> {
         .filter(|s| !s.is_empty());
 
     info!(
-        "Starting photobooth_share: device_name={:?}, bind={}, photos_dir={}, prefer_ble={}, wifi_iface={:?}",
+        "Starting photobooth_share: device_name={:?}, bind={}, photos_dir={}, prefer_ble={}, wifi_iface={:?}, allowed_roots={:?}",
         device_name,
         bind_addr,
         photos_dir.display(),
         prefer_ble,
-        wifi_iface
+        wifi_iface,
+        allowed_roots
     );
 
     let mut rqs = RQS::new(Visibility::Visible, None, None, Some(device_name.clone()));
@@ -162,6 +179,7 @@ async fn main() -> Result<(), anyhow::Error> {
         wifi_iface,
         photos_dir,
         thumbs_dir,
+        allowed_roots,
         rqs: std::sync::Mutex::new(Some(rqs)),
         sender_file,
         message_sender: message_sender.clone(),
@@ -570,11 +588,16 @@ async fn handle_quickshare_send(
 
     let use_ble_cache = json_get_bool(body, "use_ble_cache").unwrap_or(false);
     let cache_dir = std::env::temp_dir().join("photobooth-ws-cache");
-    let resolved = if use_ble_cache {
-        resolve_safe_photo(&cache_dir, &file)
-            .or_else(|| resolve_safe_photo(&state.photos_dir, &file))
+    let source_path = json_get_str(body, "source_path");
+    let resolved = if let Some(sp) = source_path {
+        resolve_source_path(&sp, &state.allowed_roots)
     } else {
-        resolve_safe_photo(&state.photos_dir, &file)
+        let cached = if use_ble_cache {
+            resolve_safe_photo(&cache_dir, &file)
+        } else {
+            None
+        };
+        cached.or_else(|| resolve_safe_photo(&state.photos_dir, &file))
     };
     let Some(photo_path) = resolved else {
         return write_json(stream, 404, "Not Found", r#"{"ok":false,"error":"Photo not found"}"#).await;
@@ -1051,7 +1074,12 @@ async fn handle_airdrop_send(
     };
     let target_name = json_get_str(body, "name").unwrap_or_else(|| target.clone());
 
-    let Some(photo_path) = resolve_safe_photo(&state.photos_dir, &file) else {
+    let source_path = json_get_str(body, "source_path");
+    let resolved_airdrop = match source_path {
+        Some(sp) => resolve_source_path(&sp, &state.allowed_roots),
+        None => resolve_safe_photo(&state.photos_dir, &file),
+    };
+    let Some(photo_path) = resolved_airdrop else {
         return write_json(stream, 404, "Not Found", r#"{"ok":false,"error":"Photo not found"}"#).await;
     };
 
@@ -1420,6 +1448,33 @@ fn resolve_safe_photo(dir: &Path, filename: &str) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+// Resolve an absolute `source_path` supplied by a photobooth instance so a
+// single daemon can serve photos from any installation. The path is
+// canonicalized (defeating `..` and symlink escapes) and must land inside one
+// of the configured allowed roots and be a regular image file.
+fn resolve_source_path(source: &str, allowed_roots: &[PathBuf]) -> Option<PathBuf> {
+    if source.is_empty() || !source.starts_with('/') {
+        return None;
+    }
+    let candidate = PathBuf::from(source);
+    let canonical = candidate.canonicalize().ok()?;
+    if !canonical.is_file() {
+        return None;
+    }
+    let is_image = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"))
+        .unwrap_or(false);
+    if !is_image {
+        return None;
+    }
+    allowed_roots
+        .iter()
+        .any(|root| canonical.starts_with(root))
+        .then_some(canonical)
 }
 
 async fn write_json(
